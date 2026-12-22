@@ -1530,6 +1530,78 @@ const lastAppliedAttrMap = new WeakMap<Element, Map<string, string>>();
 let activeObserver: MutationObserver | null = null;
 let currentLang: AppLanguage = 'ko';
 let isApplying = false;
+let hasAppliedNonKorean = false;
+let pendingMutationRafId: number | null = null;
+let pendingMutationTimerId: ReturnType<typeof setTimeout> | null = null;
+const pendingTextNodes = new Set<Text>();
+const pendingSubtreeNodes = new Set<Node>();
+const pendingAttrElements = new Set<Element>();
+
+function cancelPendingMutationFlush(): void {
+  if (pendingMutationRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(pendingMutationRafId);
+    pendingMutationRafId = null;
+  }
+  if (pendingMutationTimerId !== null) {
+    clearTimeout(pendingMutationTimerId);
+    pendingMutationTimerId = null;
+  }
+  pendingTextNodes.clear();
+  pendingSubtreeNodes.clear();
+  pendingAttrElements.clear();
+}
+
+function flushPendingMutations(): void {
+  pendingMutationRafId = null;
+  pendingMutationTimerId = null;
+  if (isApplying || currentLang === 'ko') {
+    pendingTextNodes.clear();
+    pendingSubtreeNodes.clear();
+    pendingAttrElements.clear();
+    return;
+  }
+  const textBatch = Array.from(pendingTextNodes);
+  const subtreeBatch = Array.from(pendingSubtreeNodes);
+  const attrBatch = Array.from(pendingAttrElements);
+  pendingTextNodes.clear();
+  pendingSubtreeNodes.clear();
+  pendingAttrElements.clear();
+
+  if (textBatch.length === 0 && subtreeBatch.length === 0 && attrBatch.length === 0) return;
+
+  isApplying = true;
+  try {
+    const seenHeads = new Set<Text>();
+    for (const txt of textBatch) {
+      if (!txt.isConnected) continue;
+      const run = getContiguousTextRun(txt);
+      if (run.length > 0 && !seenHeads.has(run[0])) {
+        seenHeads.add(run[0]);
+        processTextRun(run, currentLang);
+      }
+    }
+    for (const node of subtreeBatch) {
+      if (!node.isConnected) continue;
+      walkSubtree(node, currentLang);
+    }
+    for (const el of attrBatch) {
+      if (!el.isConnected) continue;
+      processElementAttrs(el, currentLang);
+    }
+  } finally {
+    activeObserver?.takeRecords();
+    isApplying = false;
+  }
+}
+
+function scheduleMutationFlush(): void {
+  if (pendingMutationRafId !== null || pendingMutationTimerId !== null) return;
+  if (typeof requestAnimationFrame === 'function') {
+    pendingMutationRafId = requestAnimationFrame(flushPendingMutations);
+  } else {
+    pendingMutationTimerId = setTimeout(flushPendingMutations, 16);
+  }
+}
 
 function isTextNodeExempt(el: Element | null): boolean {
   if (!el) return false;
@@ -1773,6 +1845,11 @@ export function applyDomI18nLanguage(lang: AppLanguage): void {
     activeObserver.disconnect();
     activeObserver = null;
   }
+  cancelPendingMutationFlush();
+
+  if (lang === 'ko' && !hasAppliedNonKorean) {
+    return;
+  }
 
   isApplying = true;
   try {
@@ -1782,53 +1859,46 @@ export function applyDomI18nLanguage(lang: AppLanguage): void {
   }
 
   if (lang === 'ko') {
+    hasAppliedNonKorean = false;
     return;
   }
 
+  hasAppliedNonKorean = true;
+
   activeObserver = new MutationObserver((mutations) => {
     if (isApplying || currentLang === 'ko') return;
-    isApplying = true;
-    try {
-      const seenHeads = new Set<Text>();
-      for (const m of mutations) {
-        if (m.type === 'characterData' && m.target.nodeType === Node.TEXT_NODE) {
-          const run = getContiguousTextRun(m.target as Text);
-          if (!seenHeads.has(run[0])) {
-            seenHeads.add(run[0]);
-            processTextRun(run, currentLang);
+    let queued = false;
+    for (const m of mutations) {
+      if (m.type === 'characterData' && m.target.nodeType === Node.TEXT_NODE) {
+        pendingTextNodes.add(m.target as Text);
+        queued = true;
+      } else if (m.type === 'childList') {
+        m.addedNodes.forEach((n) => {
+          if (n.nodeType === Node.TEXT_NODE) {
+            pendingTextNodes.add(n as Text);
+            queued = true;
+          } else if (n.nodeType === Node.ELEMENT_NODE) {
+            pendingSubtreeNodes.add(n);
+            queued = true;
           }
-        } else if (m.type === 'childList') {
-          m.addedNodes.forEach((n) => {
-            if (n.nodeType === Node.TEXT_NODE) {
-              const run = getContiguousTextRun(n as Text);
-              if (!seenHeads.has(run[0])) {
-                seenHeads.add(run[0]);
-                processTextRun(run, currentLang);
-              }
-            } else {
-              walkSubtree(n, currentLang);
+        });
+        if (m.addedNodes.length === 0 && m.removedNodes.length > 0 && m.target.nodeType === Node.ELEMENT_NODE) {
+          let c: Node | null = m.target.firstChild;
+          while (c) {
+            if (c.nodeType === Node.TEXT_NODE) {
+              pendingTextNodes.add(c as Text);
+              queued = true;
             }
-          });
-          if (m.addedNodes.length === 0 && m.removedNodes.length > 0 && m.target.nodeType === Node.ELEMENT_NODE) {
-            let c: Node | null = m.target.firstChild;
-            while (c) {
-              if (c.nodeType === Node.TEXT_NODE) {
-                const run = getContiguousTextRun(c as Text);
-                if (!seenHeads.has(run[0])) {
-                  seenHeads.add(run[0]);
-                  processTextRun(run, currentLang);
-                }
-              }
-              c = c.nextSibling;
-            }
+            c = c.nextSibling;
           }
-        } else if (m.type === 'attributes' && m.target.nodeType === Node.ELEMENT_NODE) {
-          processElementAttrs(m.target as Element, currentLang);
         }
+      } else if (m.type === 'attributes' && m.target.nodeType === Node.ELEMENT_NODE) {
+        pendingAttrElements.add(m.target as Element);
+        queued = true;
       }
-    } finally {
-      activeObserver?.takeRecords();
-      isApplying = false;
+    }
+    if (queued) {
+      scheduleMutationFlush();
     }
   });
 
